@@ -7,3 +7,5 @@
 .claude/
 .env.local
 .DS_Store
+!web/textures/
+!web/textures/**
