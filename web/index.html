@@ -1,0 +1,917 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Île — scène 3D temps réel</title>
+<style>
+  :root {
+    --ink: #1d2433;
+    --panel: rgba(255, 255, 255, 0.82);
+    --line: rgba(29, 36, 51, 0.12);
+    --accent: #2f6fd6;
+  }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #8fb4e3; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); }
+  canvas { display: block; touch-action: none; }
+  #loader {
+    position: fixed; inset: 0; display: grid; place-items: center; background: #8fb4e3; transition: opacity .6s;
+  }
+  #loader .box { width: min(320px, 80vw); text-align: center; font-size: 14px; letter-spacing: .02em; }
+  #loader .bar { height: 4px; margin-top: 12px; background: rgba(255,255,255,.4); border-radius: 2px; overflow: hidden; }
+  #loader .bar i { display: block; height: 100%; width: 0; background: #fff; transition: width .2s; }
+  #ui {
+    position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 6px;
+  }
+  #ui button {
+    width: 44px; height: 44px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel);
+    backdrop-filter: blur(8px); font-size: 20px; line-height: 1; color: var(--ink); cursor: pointer;
+  }
+  #ui button:hover { background: #fff; }
+  #ui button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #fx {
+    position: fixed; right: 16px; top: 16px; display: flex; align-items: center; gap: 10px;
+    padding: 8px 12px 8px 14px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel);
+    backdrop-filter: blur(8px); font: 500 13px/1 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); cursor: pointer;
+  }
+  #fx:hover { background: #fff; }
+  #fx:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #fx .sw { position: relative; width: 34px; height: 20px; border-radius: 999px; background: rgba(29, 36, 51, 0.22); transition: background .2s; }
+  #fx .sw::after { content: ""; position: absolute; left: 3px; top: 3px; width: 14px; height: 14px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.25); transition: transform .2s; }
+  #fx[aria-checked="true"] .sw { background: var(--accent); }
+  #fx[aria-checked="true"] .sw::after { transform: translateX(14px); }
+  #hint {
+    position: fixed; left: 16px; bottom: 16px; padding: 8px 12px; border-radius: 10px; background: var(--panel);
+    backdrop-filter: blur(8px); border: 1px solid var(--line); font-size: 12.5px; max-width: calc(100vw - 110px);
+  }
+</style>
+</head>
+<body>
+<div id="loader"><div class="box">Chargement de l'île…<div class="bar"><i id="bar"></i></div></div></div>
+<div id="ui">
+  <button id="zin" title="Zoomer" aria-label="Zoomer">+</button>
+  <button id="zout" title="Dézoomer" aria-label="Dézoomer">−</button>
+  <button id="reset" title="Recentrer" aria-label="Recentrer">⟲</button>
+</div>
+<button id="fx" role="switch" aria-checked="true" title="Flou de maquette en haut et en bas de l'image (touche T)">Effet maquette <span class="sw" aria-hidden="true"></span></button>
+<div id="hint">Molette ou pincer : zoom · Glisser : tourner · Clic droit / deux doigts : déplacer · T : effet maquette</div>
+
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { DRACOLoader } from "three/addons/loaders/DRACOLoader.js";
+import { Sky } from "three/addons/objects/Sky.js";
+import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
+import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
+import { ShaderPass } from "three/addons/postprocessing/ShaderPass.js";
+import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
+import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
+
+// version des fichiers de la scène (écrite par export_web.py) : évite qu'un navigateur garde
+// un ancien ile.glb ou une ancienne texture en cache après un nouvel export
+const ASSET_V = await fetch("assets.json", { cache: "no-store" }).then((r) => r.json()).then((j) => j.v).catch(() => Date.now());
+const asset = (url) => `${url}?v=${ASSET_V}`;
+
+// ---------- rendu ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0xc2d6ee, 100, 460);   // brume de distance (bleu pâle)
+
+// ---------- caméra : même cadrage que la caméra Blender ----------
+const camera = new THREE.PerspectiveCamera(38, innerWidth / innerHeight, 0.5, 2000);
+const HOME = { pos: new THREE.Vector3(0, 76, 82), target: new THREE.Vector3(0, 2, -3) };
+camera.position.copy(HOME.pos);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.copy(HOME.target);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.minDistance = 12;
+controls.maxDistance = 230;
+controls.maxPolarAngle = THREE.MathUtils.degToRad(82); // ne passe pas sous la mer
+controls.zoomSpeed = 0.9;
+controls.screenSpacePanning = false;
+controls.update();
+
+// garde la cible au-dessus de l'île
+controls.addEventListener("change", () => {
+  const t = controls.target;
+  const r = Math.hypot(t.x, t.z);
+  if (r > 45) { t.x *= 45 / r; t.z *= 45 / r; }
+  t.y = THREE.MathUtils.clamp(t.y, 0, 12);
+});
+
+// ---------- ciel + lumière ----------
+const sky = new Sky();
+sky.scale.setScalar(5000);
+const su = sky.material.uniforms;
+su.turbidity.value = 4; su.rayleigh.value = 1.4; su.mieCoefficient.value = 0.005; su.mieDirectionalG.value = 0.85;
+// soleil de fin d'après-midi, de côté (depuis la droite, un peu de face) : les falaises tournées
+// vers la caméra et vers l'est sont éclairées, les ombres tombent sur le côté
+const sunDir = new THREE.Vector3(1.0, 0.8, 0.45).normalize();
+su.sunPosition.value.copy(sunDir);
+scene.add(sky);
+
+const pmrem = new THREE.PMREMGenerator(renderer);
+const envScene = new THREE.Scene();
+envScene.add(sky.clone());
+scene.environment = pmrem.fromScene(envScene, 0.04).texture;
+scene.environmentIntensity = 0.45;
+
+const sun = new THREE.DirectionalLight(0xffd9a8, 3.9);   // lumière chaude
+sun.position.copy(sunDir).multiplyScalar(90);
+sun.castShadow = true;
+sun.shadow.mapSize.set(4096, 4096);
+const sc = sun.shadow.camera;
+sc.left = -48; sc.right = 48; sc.top = 48; sc.bottom = -48; sc.near = 10; sc.far = 220;
+sun.shadow.bias = -0.0004;
+sun.shadow.normalBias = 0.04;
+scene.add(sun, sun.target);
+scene.add(new THREE.HemisphereLight(0xb5d2ff, 0x6b8a3a, 0.55));   // ombres bleutées et lumineuses
+
+// ---------- mer ----------
+// La couleur, la transparence et l'écume dépendent de la distance au rivage, lue dans une carte
+// précalculée par island_shore.py (web/textures/shore_dist.png + web/shore.json).
+const SEA = {
+  shallow: new THREE.Color("#35c6cf"),  // turquoise au pied des falaises
+  mid: new THREE.Color("#1268e0"),      // bleu azur saturé
+  deep: new THREE.Color("#0a48b4"),     // large
+  foam: 0.85,                           // intensité de l'écume (0 → 1)
+};
+const shoreTex = new THREE.TextureLoader().load(asset("textures/shore_dist.png"));
+shoreTex.colorSpace = THREE.NoColorSpace;
+shoreTex.wrapS = shoreTex.wrapT = THREE.ClampToEdgeWrapping;
+const seaUniforms = {
+  uShore: { value: shoreTex },
+  uShoreBox: { value: new THREE.Vector4(-75, -75, 150, 20) },   // x0, y0, taille, distance max (m)
+  uShallow: { value: SEA.shallow }, uMid: { value: SEA.mid }, uDeep: { value: SEA.deep },
+  uFoamStrength: { value: SEA.foam },
+  uTime: { value: 0 },
+};
+fetch(asset("shore.json")).then((r) => r.json()).then((j) => seaUniforms.uShoreBox.value.set(j.x0, j.y0, j.size, j.maxd));
+
+const SEA_GLSL = `
+  uniform sampler2D uShore;
+  uniform vec4 uShoreBox;
+  uniform vec3 uShallow, uMid, uDeep;
+  uniform float uFoamStrength, uTime;
+  varying vec3 vSeaPos;
+  // bruit simplex 2D (Ashima Arts / Stefan Gustavson, licence MIT)
+  vec3 mod289(vec3 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+  vec2 mod289(vec2 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+  vec3 permute(vec3 x) { return mod289(((x * 34.0) + 1.0) * x); }
+  float snoise(vec2 v) {
+    const vec4 C = vec4(0.211324865405187, 0.366025403784439, -0.577350269189626, 0.024390243902439);
+    vec2 i = floor(v + dot(v, C.yy));
+    vec2 x0 = v - i + dot(i, C.xx);
+    vec2 i1 = (x0.x > x0.y) ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
+    vec4 x12 = x0.xyxy + C.xxzz;
+    x12.xy -= i1;
+    i = mod289(i);
+    vec3 p = permute(permute(i.y + vec3(0.0, i1.y, 1.0)) + i.x + vec3(0.0, i1.x, 1.0));
+    vec3 m = max(0.5 - vec3(dot(x0, x0), dot(x12.xy, x12.xy), dot(x12.zw, x12.zw)), 0.0);
+    m = m * m; m = m * m;
+    vec3 x = 2.0 * fract(p * C.www) - 1.0;
+    vec3 h = abs(x) - 0.5;
+    vec3 ox = floor(x + 0.5);
+    vec3 a0 = x - ox;
+    m *= 1.79284291400159 - 0.85373472095314 * (a0 * a0 + h * h);
+    vec3 g;
+    g.x = a0.x * x0.x + h.x * x0.y;
+    g.yz = a0.yz * x12.xz + h.yz * x12.yw;
+    return 130.0 * dot(m, g);
+  }
+  // distance au rivage (m) ; p = (x, z) de three.js, la carte est en (x, y) Blender avec y = -z
+  float shoreDist(vec2 p) {
+    vec2 uv = vec2(p.x - uShoreBox.x, -p.y - uShoreBox.y) / uShoreBox.z;
+    float v = texture2D(uShore, clamp(uv, 0.0, 1.0)).r;
+    return v * v * uShoreBox.w;
+  }
+  // hauteur des vagues : trois couches de bruit qui dérivent dans des directions différentes
+  float waveH(vec2 p) {
+    float t = uTime;
+    return snoise(p * 0.18 + vec2(t * 0.045, t * 0.02))
+         + snoise(p * 0.55 + vec2(-t * 0.07, t * 0.055)) * 0.45
+         + snoise(p * 1.6 + vec2(t * 0.12, -t * 0.1)) * 0.12;
+  }
+  float foamMask(vec2 p, float d) {
+    float n1 = snoise(p * 0.35 + vec2(uTime * 0.03, -uTime * 0.02)) * 0.5 + 0.5;
+    float n2 = snoise(p * 1.6 + vec2(-uTime * 0.10, uTime * 0.07)) * 0.5 + 0.5;
+    float n3 = snoise(p * 4.5 + vec2(uTime * 0.18, uTime * 0.12)) * 0.5 + 0.5;
+    float lace = smoothstep(0.24, 0.50, n2 * 0.6 + n3 * 0.4);            // écume en dentelle
+    float band = 1.0 - smoothstep(0.4, mix(1.0, 2.6, n1), d);           // bande au contact, largeur variable
+    float contact = 1.0 - smoothstep(0.2, 0.7, d);                      // liseré blanc contre la roche
+    float wave = sin(d * 2.4 + uTime * 0.9 + n1 * 4.0);                 // filets qui avancent vers la côte
+    float ribbon = smoothstep(0.88, 0.99, wave) * (1.0 - smoothstep(0.8, 4.0, d)) * smoothstep(0.35, 0.7, n2);
+    return clamp(max(band * lace, contact * 0.9) + ribbon * 0.6, 0.0, 1.0);
+  }
+`;
+const seaMat = new THREE.MeshStandardMaterial({ roughness: 0.3, metalness: 0.0, transparent: true });
+seaMat.onBeforeCompile = (shader) => {
+  Object.assign(shader.uniforms, seaUniforms);
+  shader.vertexShader = shader.vertexShader
+    .replace("#include <common>", "#include <common>\nvarying vec3 vSeaPos;")
+    .replace("#include <worldpos_vertex>", "#include <worldpos_vertex>\nvSeaPos = (modelMatrix * vec4(transformed, 1.0)).xyz;");
+  shader.fragmentShader = shader.fragmentShader
+    .replace("#include <common>", "#include <common>\n" + SEA_GLSL)
+    .replace("#include <color_fragment>", `
+      vec2 sp = vSeaPos.xz;
+      float sd = shoreDist(sp);
+      // couleur : turquoise au pied des falaises → azur → bleu du large
+      vec3 wc = mix(uShallow, uMid, smoothstep(0.3, 4.5, sd));
+      wc = mix(wc, uDeep, smoothstep(8.0, 20.0, sd));
+      float seaFoam = foamMask(sp, sd) * uFoamStrength;
+      diffuseColor.rgb = mix(wc, vec3(0.93, 0.96, 0.98), seaFoam);
+      // eau claire près des côtes : on devine le pied des falaises et les éboulis
+      diffuseColor.a = max(mix(0.35, 1.0, smoothstep(0.2, 4.5, sd)), seaFoam);`)
+    .replace("#include <roughnessmap_fragment>", "float roughnessFactor = mix(roughness, 0.9, seaFoam);")
+    // l'écume reste lumineuse même à l'ombre des falaises (lumière diffusée dans les bulles)
+    .replace("#include <emissivemap_fragment>", "#include <emissivemap_fragment>\n      totalEmissiveRadiance += vec3(0.55, 0.60, 0.62) * seaFoam;")
+    .replace("#include <normal_fragment_maps>", `#include <normal_fragment_maps>
+      {
+        // vagues : normale tirée du relief de bruit, atténuée au loin (pas de moiré) et sous l'écume
+        float e = 0.3;
+        float h0 = waveH(sp), hx = waveH(sp + vec2(e, 0.0)), hz = waveH(sp + vec2(0.0, e));
+        float k = (0.03 + 0.12 * (1.0 - smoothstep(30.0, 220.0, distance(cameraPosition, vSeaPos)))) * (1.0 - 0.7 * seaFoam);
+        vec3 wn = normalize(vec3(-(hx - h0) / e * k, 1.0, -(hz - h0) / e * k));
+        normal = normalize((viewMatrix * vec4(wn, 0.0)).xyz);
+      }`);
+};
+const sea = new THREE.Mesh(new THREE.PlaneGeometry(1200, 1200), seaMat);
+sea.rotation.x = -Math.PI / 2;
+sea.receiveShadow = true;
+scene.add(sea);
+
+// fond marin peu profond, déjà teinté par l'eau (visible seulement près des côtes, où l'eau est claire)
+const seabed = new THREE.Mesh(new THREE.PlaneGeometry(300, 300),
+  new THREE.MeshStandardMaterial({ color: new THREE.Color().setRGB(0.16, 0.40, 0.37), roughness: 1 }));
+seabed.rotation.x = -Math.PI / 2;
+seabed.position.y = -2.2;
+seabed.receiveShadow = true;
+scene.add(seabed);
+
+// ---------- textures du terrain ----------
+const texLoader = new THREE.TextureLoader();
+function loadTex(file, srgb) {
+  const t = texLoader.load(asset(file));
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  return t;
+}
+
+// masque du chemin : calculé une fois au chargement depuis path.json (exporté par island_path.py),
+// partagé par le sol (terre) et l'herbe en couches (pas d'herbe sur le chemin)
+const PATH_BOX = { x0: -52, z0: -44, w: 104, h: 88, n: 1024 };
+function h21js(x, y) {
+  let h = Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
+}
+function vnoiseJs(x, y) {
+  const xi = Math.floor(x), yi = Math.floor(y);
+  let fx = x - xi, fy = y - yi; fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+  const a = h21js(xi, yi), b = h21js(xi + 1, yi), c = h21js(xi, yi + 1), d = h21js(xi + 1, yi + 1);
+  return (a + (b - a) * fx) * (1 - fy) + (c + (d - c) * fx) * fy;
+}
+const smooth01 = (t) => { t = Math.min(Math.max(t, 0), 1); return t * t * (3 - 2 * t); };
+function buildPathMask(p) {
+  const { x0, z0, w, h, n } = PATH_BOX, px = w / n, pz = h / n;
+  // l'herbe s'éclaircit progressivement depuis la prairie jusqu'au centre du chemin :
+  // CORE = demi-largeur du cœur nu (m), WEAR = distance au-delà du bord où l'herbe redevient pleine (m)
+  const half = p.width / 2, WEAR = 2.6, CORE = 0.3;
+  const reach = half + p.edgeNoise + Math.max(p.feather, WEAR) + 0.8;
+  const dist = new Float32Array(n * n).fill(1e9);
+  for (const [ax, az, bx, bz] of p.segments) {
+    const abx = bx - ax, abz = bz - az, l2 = abx * abx + abz * abz || 1e-9;
+    const i0 = Math.max(0, Math.floor((Math.min(ax, bx) - reach - x0) / px)), i1 = Math.min(n - 1, Math.ceil((Math.max(ax, bx) + reach - x0) / px));
+    const j0 = Math.max(0, Math.floor((Math.min(az, bz) - reach - z0) / pz)), j1 = Math.min(n - 1, Math.ceil((Math.max(az, bz) + reach - z0) / pz));
+    for (let j = j0; j <= j1; j++) {
+      const z = z0 + (j + 0.5) * pz;
+      for (let i = i0; i <= i1; i++) {
+        const x = x0 + (i + 0.5) * px;
+        const t = Math.min(Math.max(((x - ax) * abx + (z - az) * abz) / l2, 0), 1);
+        const d = Math.hypot(x - ax - t * abx, z - az - t * abz), k = j * n + i;
+        if (d < dist[k]) dist[k] = d;
+      }
+    }
+  }
+  // R = chemin (0 → 1), G = état de l'herbe (0 usée, clairsemée → 1 intacte)
+  const data = new Uint8Array(n * n * 2);
+  for (let k = 0; k < n * n; k++) {
+    data[2 * k + 1] = 255;
+    if (dist[k] >= reach) continue;
+    const x = x0 + ((k % n) + 0.5) * px, z = z0 + (Math.floor(k / n) + 0.5) * pz;
+    const e = p.edgeNoise * (vnoiseJs(x * 0.9, z * 0.9) * 2 - 1);        // bord irrégulier
+    let m = 1 - smooth01((dist[k] - (half + e)) / p.feather);
+    m = smooth01((m + (vnoiseJs(x * 2.5 + 3.1, z * 2.5 + 3.1) - 0.5) * 0.6 - 0.35) / 0.4); // touffes qui mordent
+    // usure : l'herbe redevient dense progressivement en s'éloignant du bord, par plaques
+    // usure mesurée depuis le centre : 0 au cœur du chemin → 1 dans la prairie, sans palier au bord
+    let wear = smooth01((dist[k] - CORE - e * 0.6) / (half + WEAR - CORE));
+    wear = Math.min(Math.max(wear + (vnoiseJs(x * 1.3 + 7.7, z * 1.3 + 7.7) - 0.5) * 0.25 + (vnoiseJs(x * 4.1, z * 4.1) - 0.5) * 0.12, 0), 1);
+    data[2 * k] = Math.round(m * 255);
+    data[2 * k + 1] = Math.round(wear * 255);
+  }
+  const tex = new THREE.DataTexture(data, n, n, THREE.RGFormat, THREE.UnsignedByteType);
+  tex.magFilter = THREE.LinearFilter; tex.minFilter = THREE.LinearFilter; tex.needsUpdate = true;
+  return tex;
+}
+
+const terrainUniforms = {
+  // roche des falaises : Poly Haven « marble_cliff_04 » (CC0), projection triplanaire
+  uRockCol: { value: loadTex("textures/rock_diff_1k.webp", true) },
+  uRockNrm: { value: loadTex("textures/rock_nor_gl_1k.webp", false) },
+  uRockOrm: { value: loadTex("textures/rock_orm_1k.webp", false) }, // R = occlusion, G = rugosité
+  uTile: { value: 3.5 },      // taille d'une répétition de la roche, en mètres
+  uStretch: { value: 1.6 },   // étirement vertical (accentue les colonnes)
+  uTint: { value: new THREE.Color(1.0, 0.95, 0.88) },
+  uNormalStrength: { value: 0.9 },
+  // herbe : ambientCG « Grass004 » (CC0)
+  uGrassCol: { value: loadTex("textures/grass_col_512.webp", true) },
+  uGrassTile: { value: 1.6 },
+  uGrassTint: { value: new THREE.Color(1.1, 1.36, 0.7) },
+  // chemin : Poly Haven « gravelly_sand » (CC0)
+  uPathCol: { value: loadTex("textures/path_col_512.webp", true) },
+  uPathNrm: { value: loadTex("textures/path_nor_512.webp", false) },
+  uPathTile: { value: 1.3 },
+  uPathTint: { value: new THREE.Color(1.08, 1.02, 0.9) },
+  uPathSat: { value: 0.5 },   // saturation de la terre (la photo est trop orangée)
+  uPathGain: { value: 1.25 }, // luminosité de la terre
+  // chemin
+  uPathMask: { value: new THREE.DataTexture(new Uint8Array([0, 255]), 1, 1, THREE.RGFormat, THREE.UnsignedByteType) },
+  // ombres de contact au sol (sous les buissons, pierres et arbres), calculées au chargement
+  uAOMap: { value: new THREE.DataTexture(new Uint8Array([0]), 1, 1, THREE.RedFormat, THREE.UnsignedByteType) },
+  uPathBox: { value: new THREE.Vector4(PATH_BOX.x0, PATH_BOX.z0, PATH_BOX.w, PATH_BOX.h) },
+  // herbe en couches : visible de près, s'efface avec la distance
+  uFadeNear: { value: 28 }, uFadeFar: { value: 75 },
+  uDensity: { value: 70 }, // brins par mètre
+  uFlowerDensity: { value: 0.55 }, // part des cases de 30 cm qui portent une fleur, dans les plaques fleuries
+  uTime: { value: 0 },
+};
+terrainUniforms.uPathMask.value.needsUpdate = true;
+fetch(asset("path.json")).then((r) => r.json()).then((p) => { terrainUniforms.uPathMask.value = buildPathMask(p); });
+
+// fonctions GLSL communes au sol et aux couches d'herbe
+const GLSL_COMMON = `
+  uniform sampler2D uGrassCol, uPathMask, uPathCol, uPathNrm, uAOMap;
+  uniform float uPathTile, uPathSat, uPathGain;
+  uniform vec3 uPathTint;
+  uniform float uGrassTile, uFadeNear, uFadeFar, uTime, uDensity, uFlowerDensity;
+  uniform vec3 uGrassTint;
+  uniform vec4 uPathBox;
+  varying vec3 vWPos;
+  varying vec3 vWNrm;
+  float h21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+  float vnoise(vec2 p) {
+    vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(h21(i), h21(i + vec2(1, 0)), f.x), mix(h21(i + vec2(0, 1)), h21(i + vec2(1, 1)), f.x), f.y);
+  }
+  // couleur de l'herbe : texture à deux échelles + grandes plaques vert-jaune / vert sombre
+  vec3 grassColor(vec2 p) {
+    vec3 a = texture2D(uGrassCol, p / uGrassTile).rgb;
+    vec3 b = texture2D(uGrassCol, p / (uGrassTile * 3.1) + 0.37).rgb;
+    vec3 c = mix(a, b, smoothstep(0.35, 0.65, vnoise(p * 0.1)));
+    c *= mix(0.78, 1.12, vnoise(p * 0.05 + 3.0));
+    c = mix(c, c * vec3(1.18, 1.12, 0.62), smoothstep(0.55, 0.85, vnoise(p * 0.09 + 11.0)) * 0.6);
+    return c * uGrassTint;
+  }
+  // .r = chemin (0 → 1), .g = état de l'herbe (0 usée près du chemin → 1 intacte)
+  vec2 pathAt(vec2 p) { return texture2D(uPathMask, (p - uPathBox.xy) / uPathBox.zw).rg; }
+  float contactAO(vec2 p) { return texture2D(uAOMap, (p - uPathBox.xy) / uPathBox.zw).r; }
+  // part du sol couverte de brins : clairsemée près du chemin
+  float grassDensity(float wear) { return mix(0.12, 1.0, smoothstep(0.0, 0.85, wear)); }
+  // couverture d'herbe en plaques (10 à 30 cm) : près du chemin, il ne reste que des touffes
+  // séparées par de la terre ; en s'éloignant, les touffes se rejoignent en gazon continu
+  float grassCover(vec2 p, float wear) {
+    float cl = vnoise(p * 3.7 + 1.3) * 0.55 + vnoise(p * 8.9 + 4.1) * 0.3 + vnoise(p * 21.0) * 0.15;
+    float cs = vnoise(p * 6.7 + 8.1) * 0.55 + vnoise(p * 16.0 + 2.9) * 0.3 + vnoise(p * 37.0) * 0.15;
+    float c = mix(cs, cl, smoothstep(0.0, 0.8, wear));   // touffes plus petites vers le centre du chemin
+    c = clamp((c - 0.5) * 2.4 + 0.5, 0.0, 1.0);   // étale le bruit : touffes isolées comme trous de terre
+    return smoothstep(-0.11, 0.11, wear * 1.15 - 0.08 - c);
+  }
+  // ---------- pâquerettes (dessinées dans le shader, pas de texture) ----------
+  // densité : par plaques, comme dans une vraie pelouse
+  float flowerDensity(vec2 p) {
+    return uFlowerDensity * mix(0.08, 1.0, smoothstep(0.45, 0.8, vnoise(p * 0.11 + 21.0)));
+  }
+  // une corolle : n pétales, forme plus ou moins découpée ; renvoie (couverture, cœur)
+  vec2 corolla(vec2 d, float size, float pix, float n, float lobe, float spin) {
+    float eff = max(size, pix * 0.75);                      // au loin : reste au moins un point
+    float r = length(d), ang = atan(d.y, d.x) + spin;
+    float edge = eff * (1.0 - lobe + lobe * pow(abs(cos(ang * n * 0.5)), 0.6));
+    float aa = pix * 0.7 + 1e-4;
+    float cov = (1.0 - smoothstep(edge - aa, edge + aa, r)) * min(1.0, (size * size) / (eff * eff));
+    float heart = 1.0 - smoothstep(eff * 0.32 - aa, eff * 0.32 + aa, r);
+    return vec2(cov, heart);
+  }
+  // (couleur, couverture) de la fleur de la case de 30 cm qui contient p.
+  // Trois espèces, regroupées par zones comme dans une vraie prairie :
+  //   pâquerette (blanche, 12 pétales fins), bouton-d'or (jaune, 5 pétales ronds),
+  //   myosotis (petit bouquet de 3 fleurs bleues à cœur jaune)
+  // pix = taille d'un pixel au sol (m), calculée par l'appelant hors de toute condition (fwidth)
+  vec4 flower(vec2 p, float density, float pix) {
+    const float CELL = 0.3;
+    vec2 g = p / CELL, c = floor(g);
+    if (h21(c + 31.7) > density) return vec4(0.0);
+    vec2 d = (g - (c + 0.2 + 0.6 * vec2(h21(c + 3.1), h21(c + 7.9)))) * CELL;
+    float spin = h21(c + 2.2) * 6.2832;
+    float zone = vnoise(c * CELL * 0.08 + 40.0) * 0.6 + h21(c + 13.3) * 0.4;
+    if (zone < 0.38) {                                       // pâquerette
+      vec2 k = corolla(d, mix(0.03, 0.045, h21(c + 5.5)), pix, 12.0, 0.28, spin);
+      vec3 pet = mix(vec3(0.92, 0.92, 0.88), vec3(0.95, 0.70, 0.78), 0.35 * smoothstep(0.6, 1.0, length(d) / 0.04));
+      return vec4(mix(pet, vec3(0.96, 0.72, 0.08), k.y), k.x);
+    }
+    if (zone < 0.62) {                                       // bouton-d'or
+      vec2 k = corolla(d, mix(0.028, 0.04, h21(c + 5.5)), pix, 5.0, 0.35, spin);
+      return vec4(mix(vec3(0.98, 0.78, 0.05), vec3(0.85, 0.55, 0.02), k.y), k.x);
+    }
+    // myosotis : trois petites fleurs serrées
+    vec2 best = vec2(0.0); float bd = 1e9;
+    for (int i = 0; i < 3; i++) {
+      float a = spin + float(i) * 2.094;
+      vec2 di = d - vec2(cos(a), sin(a)) * 0.03;
+      if (length(di) < bd) { bd = length(di); best = di; }
+    }
+    vec2 k = corolla(best, 0.022, pix, 5.0, 0.4, spin);
+    return vec4(mix(vec3(0.55, 0.70, 1.0), vec3(0.98, 0.92, 0.55), k.y), k.x);
+  }
+  // herbe usée : un peu plus pâle et jaune
+  vec3 wornGrass(vec3 c, float wear) { return mix(c * vec3(1.12, 1.02, 0.66), c, smoothstep(0.2, 1.0, wear)); }
+  // terre du chemin : texture à deux échelles (anti-répétition) + grandes variations de teinte
+  vec3 earthColor(vec2 p) {
+    vec3 a = texture2D(uPathCol, p / uPathTile).rgb;
+    vec3 b = texture2D(uPathCol, p / (uPathTile * 2.9) + 0.61).rgb;
+    vec3 c = mix(a, b, smoothstep(0.35, 0.65, vnoise(p * 0.15 + 5.0)));
+    c = mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, uPathSat);
+    return c * uPathTint * uPathGain * mix(0.85, 1.1, vnoise(p * 0.12 + 9.0));
+  }
+  // présence des couches d'herbe selon la distance à la caméra (1 près, 0 loin)
+  // présence des couches d'herbe : 1 de près ; s'efface au loin et dès qu'un brin devient plus petit
+  // qu'environ un pixel (sinon la grille des brins crée du moiré)
+  float shellFade(vec3 wp) {
+    float d = 1.0 - smoothstep(uFadeNear, uFadeFar, distance(cameraPosition, wp));
+    float px = length(fwidth(wp.xz * uDensity));   // nombre de brins par pixel
+    return d * (1.0 - smoothstep(0.3, 0.7, px));
+  }
+`;
+// projection triplanaire de la roche (falaises et pierres)
+const TRI_GLSL = `
+        uniform sampler2D uRockCol, uRockNrm, uRockOrm;
+        uniform float uTile, uStretch, uNormalStrength;
+        uniform vec3 uTint;
+        vec3 triWeights(vec3 n) { vec3 w = pow(abs(n), vec3(4.0)); return w / (w.x + w.y + w.z); }
+        // UV des trois projections : X (plan ZY), Y (plan XZ, dessus), Z (plan XY)
+        void triUV(vec3 p, float s, out vec2 ux, out vec2 uy, out vec2 uz) {
+          ux = vec2(p.z, p.y / uStretch) / s; uy = p.xz / s; uz = vec2(p.x, p.y / uStretch) / s;
+        }
+        vec4 triSample(sampler2D t, vec3 p, vec3 w, float s) {
+          vec2 ux, uy, uz; triUV(p, s, ux, uy, uz);
+          return texture2D(t, ux) * w.x + texture2D(t, uy) * w.y + texture2D(t, uz) * w.z;
+        }
+        // normal map triplanaire, mélange « whiteout », résultat en espace monde
+        vec3 triNormal(vec3 p, vec3 n, vec3 w, float s) {
+          vec2 ux, uy, uz; triUV(p, s, ux, uy, uz);
+          vec3 tx = texture2D(uRockNrm, ux).xyz * 2.0 - 1.0;
+          vec3 ty = texture2D(uRockNrm, uy).xyz * 2.0 - 1.0;
+          vec3 tz = texture2D(uRockNrm, uz).xyz * 2.0 - 1.0;
+          vec3 sg = sign(n);
+          tx.x *= sg.x; ty.x *= sg.y; tz.x *= -sg.z;
+          tx = vec3(tx.xy + n.zy, abs(tx.z) * n.x);
+          ty = vec3(ty.xy + n.xz, abs(ty.z) * n.y);
+          tz = vec3(tz.xy + n.xy, abs(tz.z) * n.z);
+          return normalize(tx.zyx * w.x + ty.xzy * w.y + tz.xyz * w.z);
+        }`;
+const VERT_WORLD = [
+  "#include <common>", "#include <common>\nvarying vec3 vWPos;\nvarying vec3 vWNrm;",
+  "#include <worldpos_vertex>", "#include <worldpos_vertex>\nvWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;\nvWNrm = normalize(mat3(modelMatrix) * objectNormal);",
+];
+
+function setupTerrainMaterial(m) {
+  m.transparent = false; m.depthWrite = true; m.opacity = 1; m.alphaTest = 0;
+  m.vertexColors = true;
+  m.roughness = 0.9;
+  m.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, terrainUniforms);
+    shader.vertexShader = shader.vertexShader.replace(VERT_WORLD[0], VERT_WORLD[1]).replace(VERT_WORLD[2], VERT_WORLD[3]);
+    shader.fragmentShader = shader.fragmentShader
+      .replace("#include <common>", `#include <common>
+        ${GLSL_COMMON}
+        ${TRI_GLSL}`)
+      .replace("#include <color_fragment>", `
+        vec3 wN = normalize(vWNrm);
+        vec3 tw = triWeights(wN);
+        float rockMask = vColor.a;
+        // roche : deux échelles mélangées par un bruit (casse la répétition)
+        float bl = smoothstep(0.4, 0.6, vnoise(vWPos.xz * 0.12));
+        vec3 rc = mix(triSample(uRockCol, vWPos, tw, uTile).rgb, triSample(uRockCol, vWPos, tw, uTile * 2.7).rgb, bl);
+        vec4 orm = triSample(uRockOrm, vWPos, tw, uTile);
+        float macro = mix(0.8, 1.15, vnoise(vWPos.xz * 0.08 + 7.0));
+        float foot = mix(0.65, 1.0, clamp((vWPos.y + 0.5) / 3.5, 0.0, 1.0));
+        rc *= uTint * mix(1.0, orm.r, 0.7) * macro * foot;
+        // herbe au sol ; plus sombre là où les couches d'herbe la recouvrent (on voit le pied des brins)
+        vec2 pw = pathAt(vWPos.xz);
+        float notRock = clamp(1.0 - rockMask * 2.0, 0.0, 1.0);
+        float wear = mix(1.0, pw.g, notRock);
+        float dens = grassDensity(wear);
+        float cover = mix(1.0, grassCover(vWPos.xz, wear), notRock);
+        vec3 earth = earthColor(vWPos.xz);
+        vec3 grass = wornGrass(grassColor(vWPos.xz), wear);
+        // plus sombre là où les couches d'herbe la recouvrent (on voit le pied des brins)
+        // de loin (pas de brins dessinés) le sol représente la pointe claire des brins ; de près il en est le pied, plus sombre
+        grass *= mix(1.18, 0.68, shellFade(vWPos) * dens * (1.0 - smoothstep(0.15, 0.4, rockMask)));
+        // touffes d'herbe sur la terre : le chemin se dissout progressivement dans la prairie
+        vec3 ground = mix(earth, grass, cover);
+        vec4 fl = flower(vWPos.xz, flowerDensity(vWPos.xz) * smoothstep(0.6, 0.9, cover) * notRock, length(fwidth(vWPos.xz)));
+        ground = mix(ground, fl.rgb, fl.a);
+        ground *= 1.0 - 0.5 * contactAO(vWPos.xz);   // ombre de contact
+        float earthAmt = (1.0 - cover) * notRock;
+        diffuseColor.rgb = mix(ground, rc, rockMask);
+        // sous l'eau : teinte turquoise qui fonce avec la profondeur (vu à travers l'eau claire des côtes)
+        float uw = smoothstep(0.0, 1.6, -vWPos.y);
+        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.20, 0.50, 0.56) + vec3(0.0, 0.03, 0.06), uw);`)
+      .replace("#include <roughnessmap_fragment>", "float roughnessFactor = mix(roughness, orm.g, rockMask);")
+      .replace("#include <normal_fragment_maps>", `#include <normal_fragment_maps>
+        vec3 rockN = (viewMatrix * vec4(triNormal(vWPos, wN, tw, uTile), 0.0)).xyz;
+        normal = normalize(mix(normal, normalize(rockN), rockMask * uNormalStrength));
+        // relief fin du chemin (projection de dessus : u = x, v = z)
+        if (earthAmt > 0.001) {
+          vec3 tn = texture2D(uPathNrm, vWPos.xz / uPathTile).xyz * 2.0 - 1.0;
+          vec3 pn = normalize(vec3(tn.x + wN.x, abs(tn.z) * wN.y, tn.y + wN.z));
+          normal = normalize(mix(normal, normalize((viewMatrix * vec4(pn, 0.0)).xyz), earthAmt * 0.8));
+        }`);
+  };
+  m.needsUpdate = true;
+}
+
+// ---------- pierres : même calcaire que les falaises, plus gris et clair ----------
+const rockUniforms = { ...terrainUniforms, uTile: { value: 1.2 }, uStretch: { value: 1.0 } };
+function setupRockMaterial(m) {
+  m.roughness = 0.85; m.metalness = 0;
+  m.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, rockUniforms);
+    shader.vertexShader = shader.vertexShader
+      .replace("#include <common>", "#include <common>\nvarying vec3 vWPos;\nvarying vec3 vWNrm;\nvarying float vLocalY;")
+      .replace("#include <worldpos_vertex>", `#include <worldpos_vertex>
+        mat4 mInst = modelMatrix;
+        #ifdef USE_INSTANCING
+          mInst = modelMatrix * instanceMatrix;
+        #endif
+        vWPos = (mInst * vec4(transformed, 1.0)).xyz;
+        vWNrm = normalize(mat3(mInst) * objectNormal);
+        vLocalY = position.y;   // 0 à la base, 1 au sommet`);
+    shader.fragmentShader = shader.fragmentShader
+      .replace("#include <common>", `#include <common>
+        ${GLSL_COMMON}
+        ${TRI_GLSL}
+        varying float vLocalY;`)
+      .replace("#include <color_fragment>", `
+        vec3 wN = normalize(vWNrm);
+        vec3 tw = triWeights(wN);
+        vec3 rc = triSample(uRockCol, vWPos, tw, uTile).rgb;
+        vec4 orm = triSample(uRockOrm, vWPos, tw, uTile);
+        rc = mix(vec3(dot(rc, vec3(0.2126, 0.7152, 0.0722))), rc, 0.55) * 0.95;   // calcaire gris clair
+        rc *= mix(1.0, orm.r, 0.6);
+        rc *= mix(0.55, 1.0, smoothstep(0.0, 0.35, vLocalY));                    // pied assombri (contact au sol)
+        diffuseColor.rgb = rc;`)
+      .replace("#include <roughnessmap_fragment>", "float roughnessFactor = orm.g;")
+      .replace("#include <normal_fragment_maps>", `#include <normal_fragment_maps>
+        normal = normalize(mix(normal, normalize((viewMatrix * vec4(triNormal(vWPos, wN, tw, uTile), 0.0)).xyz), 0.8));`);
+  };
+  m.needsUpdate = true;
+}
+
+// ---------- buissons (cartes de touffes de feuilles, instanciés) ----------
+// Chaque buisson reçoit une teinte légèrement différente (tirée de sa position) et s'assombrit vers le bas.
+function setupBushMaterial(m, core) {
+  if (!core) { m.transparent = false; m.alphaTest = 0.5; m.depthWrite = true; m.side = THREE.DoubleSide; }
+  m.roughness = core ? 0.9 : 0.8; m.metalness = 0;
+  m.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace("#include <common>", "#include <common>\nvarying float vBushY;\nvarying vec3 vTint;")
+      .replace("#include <begin_vertex>", `#include <begin_vertex>
+        vBushY = position.y;                       // 0 à la base du buisson
+        vec2 ip = vec2(0.0);
+        #ifdef USE_INSTANCING
+          ip = instanceMatrix[3].xz;
+        #endif
+        float hr = fract(sin(dot(ip, vec2(12.9898, 78.233))) * 43758.5453);
+        float hg = fract(sin(dot(ip, vec2(39.3468, 11.135))) * 24634.6345);
+        vTint = vec3(mix(0.85, 1.12, hr), mix(0.9, 1.08, hg), mix(0.7, 1.0, hr * hg));`);
+    shader.fragmentShader = shader.fragmentShader
+      .replace("#include <common>", "#include <common>\nvarying float vBushY;\nvarying vec3 vTint;")
+      .replace("#include <color_fragment>", `#include <color_fragment>
+        diffuseColor.rgb *= vTint * mix(0.55, 1.25, smoothstep(0.0, 0.9, vBushY));   // pied sombre, sommet clair`);
+  };
+  m.needsUpdate = true;
+}
+
+// ---------- ombres de contact ----------
+// Carte d'assombrissement du sol (10 cm/px) : une tache douce sous chaque buisson, pierre, arbre et arbuste,
+// d'après leur position et leur taille dans le GLB. Remplace une occlusion ambiante calculée à chaque image.
+function buildContactAO(root) {
+  const { x0, z0, w, h, n } = PATH_BOX, px = w / n, pz = h / n;
+  const occ = new Float32Array(n * n);
+  const splat = (x, z, R, k) => {
+    const reach = 1.4 * R;
+    const i0 = Math.max(0, Math.floor((x - reach - x0) / px)), i1 = Math.min(n - 1, Math.ceil((x + reach - x0) / px));
+    const j0 = Math.max(0, Math.floor((z - reach - z0) / pz)), j1 = Math.min(n - 1, Math.ceil((z + reach - z0) / pz));
+    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+      const d = Math.hypot(x0 + (i + 0.5) * px - x, z0 + (j + 0.5) * pz - z);
+      const a = k * (1 - smooth01((d - 0.35 * R) / (1.05 * R)));
+      if (a > 0) { const q = j * n + i; occ[q] = 1 - (1 - occ[q]) * (1 - a); }
+    }
+  };
+  const KINDS = { Web_BushCore: [0.6, 1.25], Web_Rock: [0.5, 1.0], Web_Bark: [0.45, 1.0], Web_ShrubBranch: [0.5, 1.0] };
+  const m = new THREE.Matrix4(), pos = new THREE.Vector3(), quat = new THREE.Quaternion(), scl = new THREE.Vector3();
+  root.updateMatrixWorld(true);
+  root.traverse((o) => {
+    if (!o.isMesh) return;
+    const kind = [].concat(o.material).map((mm) => KINDS[mm.name]).find(Boolean);
+    if (!kind) return;
+    const [k, grow] = kind;
+    o.geometry.computeBoundingBox();
+    const bb = o.geometry.boundingBox, r0 = Math.max(bb.max.x - bb.min.x, bb.max.z - bb.min.z) / 2 * grow;
+    const one = (mw) => { mw.decompose(pos, quat, scl); splat(pos.x, pos.z, r0 * Math.max(scl.x, scl.z), k); };
+    if (o.isInstancedMesh) for (let i = 0; i < o.count; i++) { o.getMatrixAt(i, m); one(m.premultiply(o.matrixWorld)); }
+    else one(o.matrixWorld);
+  });
+  const data = new Uint8Array(n * n);
+  for (let q = 0; q < n * n; q++) data[q] = Math.round(Math.min(occ[q], 1) * 255);
+  const tex = new THREE.DataTexture(data, n, n, THREE.RedFormat, THREE.UnsignedByteType);
+  tex.magFilter = THREE.LinearFilter; tex.minFilter = THREE.LinearFilter; tex.needsUpdate = true;
+  return tex;
+}
+
+// ---------- herbe en couches (« shell texturing ») ----------
+// Le plateau est redessiné en GRASS.layers couches empilées sur GRASS.height mètres.
+// Chaque couche ne garde que les pixels qui tombent dans un brin : vus d'en haut, ils forment un gazon dense.
+const GRASS = { layers: 16, height: 0.06, density: 70 /* brins par mètre */ };
+terrainUniforms.uDensity.value = GRASS.density;
+const grassUniforms = { ...terrainUniforms, uLayers: { value: GRASS.layers }, uGrassH: { value: GRASS.height } };
+
+function makeGrassShells(terrain) {
+  // ne garde que les triangles du plateau (masque roche faible) : rien sur les falaises
+  const g = terrain.geometry, col = g.attributes.color, idx = g.index.array, keep = [];
+  for (let i = 0; i < idx.length; i += 3) {
+    const a = idx[i], b = idx[i + 1], c = idx[i + 2];
+    if (Math.max(col.getW(a), col.getW(b), col.getW(c)) < 0.6) keep.push(a, b, c);
+  }
+  const geo = new THREE.BufferGeometry();
+  for (const k of ["position", "normal", "color"]) geo.setAttribute(k, g.attributes[k]);
+  geo.setIndex(keep);
+
+  const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1, metalness: 0 });
+  mat.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, grassUniforms);
+    shader.vertexShader = shader.vertexShader
+      .replace(VERT_WORLD[0], VERT_WORLD[1] + "\nuniform float uLayers, uGrassH;\nvarying float vLayer;")
+      .replace("#include <begin_vertex>", `#include <begin_vertex>
+        vLayer = (float(gl_InstanceID) + 1.0) / uLayers;
+        transformed += normalize(objectNormal) * vLayer * uGrassH;`)
+      .replace(VERT_WORLD[2], VERT_WORLD[3]);
+    shader.fragmentShader = shader.fragmentShader
+      .replace("#include <common>", `#include <common>
+        ${GLSL_COMMON}
+        varying float vLayer;`)
+      .replace("#include <color_fragment>", `
+        float rockMask = vColor.a;
+        // hauteur de l'herbe à cet endroit : 0 sur le chemin, au bord des falaises, et au loin
+        vec2 pw = pathAt(vWPos.xz);
+        float wear = pw.g;
+        float hMask = (1.0 - smoothstep(0.1, 0.35, rockMask)) * shellFade(vWPos);
+        vec2 p = vWPos.xz;
+        p += vec2(sin(uTime * 1.3 + p.x * 0.7), cos(uTime * 1.1 + p.y * 0.6)) * 0.005 * vLayer * vLayer; // brise légère
+        vec2 gc = mat2(0.8, -0.6, 0.6, 0.8) * p * uDensity, cell = floor(gc);
+        vec2 f = fract(gc) - 0.5 - (vec2(h21(cell + 5.1), h21(cell + 9.7)) - 0.5) * 0.5;
+        float pix = length(fwidth(vWPos.xz));
+        float gcov = grassCover(vWPos.xz, wear);
+        if (gcov < 0.5) discard;                               // pas de brins sur la terre nue
+        // fleur posée sur le gazon : occupe les couches juste sous la pointe des brins
+        // (calculée seulement pour ces couches, c'est la partie la plus coûteuse)
+        float topH = hMask * mix(0.35, 1.0, wear);
+        vec4 fl = vec4(0.0);
+        if (vLayer > 0.72 * topH && vLayer < 0.97 * topH)
+          fl = flower(vWPos.xz, flowerDensity(vWPos.xz) * smoothstep(0.6, 0.9, gcov) * (1.0 - smoothstep(0.1, 0.35, rockMask)), pix);
+        if (fl.a > 0.5) {
+          diffuseColor.rgb = fl.rgb;
+        } else {
+          if (h21(cell + 1.7) > grassDensity(wear)) discard;    // brins clairsemés près du chemin
+          float bladeH = (0.5 + 0.5 * h21(cell)) * topH;        // et plus courts
+          if (vLayer > bladeH) discard;
+          float k = vLayer / max(bladeH, 1e-3);
+          if (length(f) > 0.55 * (1.0 - k)) discard;           // brin effilé vers la pointe
+          diffuseColor.rgb = wornGrass(grassColor(vWPos.xz), wear) * mix(0.62, 1.22, k); // pied sombre, pointe claire
+        }
+        diffuseColor.rgb *= 1.0 - 0.45 * contactAO(vWPos.xz);`);
+  };
+
+  const shells = new THREE.InstancedMesh(geo, mat, GRASS.layers);
+  for (let i = 0; i < GRASS.layers; i++) shells.setMatrixAt(i, new THREE.Matrix4());
+  shells.frustumCulled = false;
+  shells.castShadow = false;
+  shells.receiveShadow = true;
+  terrain.updateWorldMatrix(true, false);
+  shells.applyMatrix4(terrain.matrixWorld);
+  return shells;
+}
+let grassShells = null;
+
+// ---------- île ----------
+const draco = new DRACOLoader().setDecoderPath("https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/libs/draco/gltf/");
+const loader = new GLTFLoader().setDRACOLoader(draco);
+const bar = document.getElementById("bar");
+loader.load(asset("ile.glb"), (gltf) => {
+  gltf.scene.traverse((o) => {
+    if (!o.isMesh) return;
+    o.castShadow = true;
+    o.receiveShadow = true;
+    const mats = Array.isArray(o.material) ? o.material : [o.material];
+    for (const m of mats) {
+      switch (m.name) {
+        case "Web_Leaf":
+        case "Web_Twig":
+          m.vertexColors = false; // les couleurs de sommets des brindilles servaient à une teinte d'automne
+          m.side = THREE.DoubleSide;
+          m.roughness = 0.95;
+          break;
+        case "Web_ShrubLeaf":
+          m.transparent = false; m.alphaTest = 0.5; m.depthWrite = true; m.side = THREE.DoubleSide;
+          break;
+        case "Web_Terrain":
+          setupTerrainMaterial(m);
+          break;
+        case "Web_Rock":
+          setupRockMaterial(m);
+          break;
+        case "Web_Bush":
+          setupBushMaterial(m, false);
+          break;
+        case "Web_BushCore":
+          setupBushMaterial(m, true);
+          break;
+      }
+      m.needsUpdate = true;
+    }
+  });
+  scene.add(gltf.scene);
+  const terrain = gltf.scene.getObjectByName("Terrain");
+  if (terrain) { grassShells = makeGrassShells(terrain); scene.add(grassShells); }
+  terrainUniforms.uAOMap.value = buildContactAO(gltf.scene);
+  const l = document.getElementById("loader");
+  l.style.opacity = 0; setTimeout(() => l.remove(), 700);
+}, (e) => { if (e.total) bar.style.width = (100 * e.loaded / e.total) + "%"; },
+(err) => { document.querySelector("#loader .box").textContent = "Impossible de charger ile.glb : " + err.message; });
+
+// ---------- boutons zoom / recentrer ----------
+let anim = null;
+function animateTo(pos, target, ms = 600) {
+  anim = { p0: camera.position.clone(), t0: controls.target.clone(), p1: pos, t1: target, start: performance.now(), ms };
+}
+function dolly(factor) {
+  const dir = camera.position.clone().sub(controls.target);
+  const d = THREE.MathUtils.clamp(dir.length() * factor, controls.minDistance, controls.maxDistance);
+  animateTo(controls.target.clone().add(dir.setLength(d)), controls.target.clone(), 350);
+}
+document.getElementById("zin").onclick = () => dolly(0.7);
+document.getElementById("zout").onclick = () => dolly(1 / 0.7);
+document.getElementById("reset").onclick = () => animateTo(HOME.pos.clone(), HOME.target.clone(), 900);
+addEventListener("keydown", (e) => {
+  if (e.key === "+" || e.key === "=") dolly(0.7);
+  if (e.key === "-") dolly(1 / 0.7);
+});
+
+// ---------- effet maquette (tilt-shift) ----------
+// Une bande horizontale reste nette autour du point visé ; au-dessus et en dessous, le flou augmente
+// progressivement. Flou gaussien séparable (horizontal puis vertical), appliqué trois fois en affinant.
+const TiltShiftShader = {
+  uniforms: {
+    tDiffuse: { value: null }, uDir: { value: new THREE.Vector2() },
+    uFocus: { value: 0.5 },   // hauteur de la bande nette (0 bas → 1 haut de l'image)
+    uBand: { value: 0.1 },    // demi-hauteur de la bande nette
+    uSoft: { value: 0.38 },   // distance sur laquelle le flou monte à son maximum
+    uRadius: { value: 9 },    // flou maximal (px)
+  },
+  vertexShader: `varying vec2 vUv;
+    void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: `uniform sampler2D tDiffuse; uniform vec2 uDir; uniform float uFocus, uBand, uSoft, uRadius;
+    varying vec2 vUv;
+    void main() {
+      float r = smoothstep(uBand, uBand + uSoft, abs(vUv.y - uFocus)) * uRadius;
+      vec2 o1 = uDir * r * 1.3846153846, o2 = uDir * r * 3.2307692308;
+      vec4 c = texture2D(tDiffuse, vUv) * 0.2270270270;
+      c += (texture2D(tDiffuse, vUv + o1) + texture2D(tDiffuse, vUv - o1)) * 0.3162162162;
+      c += (texture2D(tDiffuse, vUv + o2) + texture2D(tDiffuse, vUv - o2)) * 0.0702702703;
+      gl_FragColor = c;
+    }`,
+};
+const composer = new EffectComposer(renderer, new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 }));
+composer.setPixelRatio(renderer.getPixelRatio());
+composer.setSize(innerWidth, innerHeight);
+composer.addPass(new RenderPass(scene, camera));
+// halo léger autour des zones très lumineuses (écume, roche et herbe en plein soleil, ciel)
+const bloom = new THREE.Vector2(innerWidth, innerHeight);
+composer.addPass(new UnrealBloomPass(bloom, 0.22, 0.6, 0.9));
+const tiltPasses = [[1, 0, 1], [0, 1, 1], [1, 0, 0.55], [0, 1, 0.55], [1, 0, 0.3], [0, 1, 0.3]].map(([x, y, k]) => {
+  const pass = new ShaderPass(TiltShiftShader);
+  pass.userData = { x, y, k };
+  composer.addPass(pass);
+  return pass;
+});
+composer.addPass(new OutputPass());   // tone mapping + sRGB
+
+// étalonnage final (sur l'image en sRGB) : couleurs plus vives sans saturer ce qui l'est déjà,
+// hautes lumières chaudes, ombres légèrement bleutées, noirs relevés, vignettage discret
+const GradeShader = {
+  uniforms: {
+    tDiffuse: { value: null },
+    uSat: { value: 1.06 }, uVibrance: { value: 0.18 },
+    uWarm: { value: 1.0 }, uLift: { value: 0.025 }, uVignette: { value: 0.22 },
+  },
+  vertexShader: `varying vec2 vUv;
+    void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: `uniform sampler2D tDiffuse; uniform float uSat, uVibrance, uWarm, uLift, uVignette;
+    varying vec2 vUv;
+    void main() {
+      vec3 c = texture2D(tDiffuse, vUv).rgb;
+      float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+      float sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+      c = mix(vec3(l), c, uSat + uVibrance * (1.0 - sat));
+      c += uWarm * vec3(0.035, 0.018, -0.025) * smoothstep(0.45, 1.0, l);
+      c += uWarm * vec3(-0.012, 0.0, 0.022) * (1.0 - smoothstep(0.0, 0.45, l));
+      c = c * (1.0 - uLift) + uLift;
+      vec2 q = vUv - 0.5;
+      c *= 1.0 - uVignette * dot(q, q) * 2.0;
+      gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
+    }`,
+};
+composer.addPass(new ShaderPass(GradeShader));
+
+let tiltOn = true;
+try { tiltOn = localStorage.getItem("ile-tiltshift") !== "off"; } catch (e) {}
+const fxBtn = document.getElementById("fx");
+function setTilt(on) {
+  tiltOn = on;
+  for (const p of tiltPasses) p.enabled = on;
+  fxBtn.setAttribute("aria-checked", String(on));
+  try { localStorage.setItem("ile-tiltshift", on ? "on" : "off"); } catch (e) {}
+}
+setTilt(tiltOn);
+fxBtn.onclick = () => setTilt(!tiltOn);
+addEventListener("keydown", (e) => { if (e.key === "t" || e.key === "T") setTilt(!tiltOn); });
+
+const _ndc = new THREE.Vector3();
+function updateTilt() {
+  // la bande nette suit le point visé par la caméra
+  const focus = THREE.MathUtils.clamp((_ndc.copy(controls.target).project(camera).y + 1) / 2, 0.2, 0.8);
+  const w = renderer.domElement.width, h = renderer.domElement.height, pr = renderer.getPixelRatio();
+  for (const p of tiltPasses) {
+    const { x, y, k } = p.userData;
+    p.uniforms.uDir.value.set(x / w, y / h);
+    p.uniforms.uFocus.value = focus;
+    p.uniforms.uRadius.value = TiltShiftShader.uniforms.uRadius.value * k * pr;
+  }
+}
+
+// ---------- boucle ----------
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const t = clock.getElapsedTime();
+  seaUniforms.uTime.value = t;
+  terrainUniforms.uTime.value = t;
+  // au-delà de la distance d'effacement, l'herbe en couches est invisible : on ne la dessine plus
+  if (grassShells) grassShells.visible = camera.position.distanceTo(controls.target) < terrainUniforms.uFadeFar.value + 45;
+  if (anim) {
+    let k = Math.min((performance.now() - anim.start) / anim.ms, 1);
+    k = 1 - Math.pow(1 - k, 3);
+    camera.position.lerpVectors(anim.p0, anim.p1, k);
+    controls.target.lerpVectors(anim.t0, anim.t1, k);
+    if (k >= 1) anim = null;
+  }
+  controls.update();
+  if (tiltOn) updateTilt();
+  composer.render();   // toujours : halo et étalonnage restent actifs sans l'effet maquette
+});
+
+addEventListener("resize", () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  composer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>

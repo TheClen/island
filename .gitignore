@@ -1,0 +1,18 @@
+# macOS
+.DS_Store
+
+# Fichiers Blender (trop lourds pour GitHub, > 100 Mo)
+*.blend
+*.blend1
+
+# Sources lourdes (modèles et textures d'origine, rendus de travail)
+assets/
+textures/
+renders/
+
+# Python
+__pycache__/
+
+# Vercel
+.vercel
+.claude/
