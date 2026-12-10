@@ -1,0 +1,9 @@
+*.blend
+*.blend1
+/assets/
+/textures/
+/renders/
+*.py
+.claude/
+.env.local
+.DS_Store

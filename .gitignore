@@ -6,9 +6,9 @@
 *.blend1
 
 # Sources lourdes (modèles et textures d'origine, rendus de travail)
-assets/
-textures/
-renders/
+/assets/
+/textures/
+/renders/
 
 # Python
 __pycache__/
@@ -16,3 +16,4 @@ __pycache__/
 # Vercel
 .vercel
 .claude/
+.env*
